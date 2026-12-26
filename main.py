@@ -40,9 +40,11 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
 
     r_meta = [prep(cl, c_cnt) for cl in row_clues]
     c_meta = [prep(cl, r_cnt) for cl in col_clues]
+    r_sums = [sum(cl) for cl in row_clues]
+    c_sums = [sum(cl) for cl in col_clues]
     cache = {}
 
-    def solve_line(meta, length, all_mask, m1, m0, cache_key):
+    def solve_line(meta, length, all_mask, m1, m0, cache_key, target_sum):
         key = (cache_key, m1, m0)
         if key in cache:
             return cache[key]
@@ -52,6 +54,21 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
             out = None if m1 else (0, all_mask)
             cache[key] = out
             return out
+
+        # O(1) cardinality shortcuts before running 4-pass DP
+        c1_cnt = m1.bit_count()
+        if c1_cnt > target_sum:
+            cache[key] = None
+            return None
+        poss1 = all_mask ^ m0
+        p1_cnt = poss1.bit_count()
+        if p1_cnt < target_sum:
+            cache[key] = None
+            return None
+        if c1_cnt == target_sum:
+            m0 = all_mask ^ m1
+        elif p1_cnt == target_sum:
+            m1 = poss1
 
         # Fast-path verification when line is fully determined
         if (m1 | m0) == all_mask:
@@ -213,7 +230,7 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
                 dr ^= lsb
                 om1 = r1[r]
                 om0 = r0[r]
-                res = solve_line(r_meta[r], c_cnt, all_c, om1, om0, r)
+                res = solve_line(r_meta[r], c_cnt, all_c, om1, om0, r, r_sums[r])
                 if res is None:
                     return -1
                 nm1, nm0 = res
@@ -249,7 +266,7 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
                 dc ^= lsb
                 om1 = c1[c]
                 om0 = c0[c]
-                res = solve_line(c_meta[c], r_cnt, all_r, om1, om0, r_cnt + c)
+                res = solve_line(c_meta[c], r_cnt, all_r, om1, om0, r_cnt + c, c_sums[c])
                 if res is None:
                     return -1
                 nm1, nm0 = res
@@ -292,20 +309,18 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
         c_unk = [all_r ^ (c1[c] | c0[c]) for c in range(c_cnt)]
         r_uc = [u.bit_count() for u in r_unk]
         c_uc = [u.bit_count() for u in c_unk]
+        # Focus on the tightest rows first for fast candidate scoring
+        active_rows = sorted((r_uc[r], r) for r in range(r_cnt) if r_uc[r])[:8]
         cands = []
-        for r in range(r_cnt):
+        for ru, r in active_rows:
             u = r_unk[r]
-            if not u:
-                continue
             kn = r1[r] | r0[r]
-            ru = r_uc[r]
             m = u
             while m:
                 cl = m & -m
                 c = cl.bit_length() - 1
                 m ^= cl
                 cu = c_uc[c]
-                # Border-cell + minimum-slack score (higher = stronger propagation)
                 adj = 0
                 if c > 0 and ((kn >> (c - 1)) & 1):
                     adj += 2
@@ -426,19 +441,24 @@ def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
     sol = dfs(row1, row0, col1, col0)
     if sol is None:
         raise ValueError("No solution found")
-    return "\n".join(
-        "".join("#" if (sol[r] >> c) & 1 else "." for c in range(c_cnt))
-        for r in range(r_cnt)
-    ) + "\n"
+    out = bytearray()
+    for r in range(r_cnt):
+        m = sol[r]
+        for c in range(c_cnt):
+            out.append(35 if (m >> c) & 1 else 46)
+        out.append(10)
+    return bytes(out)
 
 
 def main():
     env = posix.environ
-    in_dir = (env.get(b"MAKEFUN_INPUT_DIR") or b"/input").decode()
-    out_dir = (env.get(b"MAKEFUN_OUTPUT_DIR") or b"/output").decode()
-    fname = next(f for f in posix.listdir(in_dir) if f.endswith(".in"))
-    with open(in_dir + "/" + fname, "r", encoding="utf-8") as fh:
-        lines = fh.read().splitlines()
+    in_dir = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
+    out_dir = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
+    fname = next(f for f in posix.listdir(in_dir) if f.endswith(b".in"))
+    fd = posix.open(in_dir + b"/" + fname, 0)
+    raw = posix.read(fd, 65536)
+    posix.close(fd)
+    lines = raw.splitlines()
     parts = lines[0].split()
     r_cnt = int(parts[0])
     c_cnt = int(parts[1])
@@ -450,13 +470,14 @@ def main():
     row_clues = [parse_clue(lines[1 + i]) for i in range(r_cnt)]
     col_clues = [parse_clue(lines[1 + r_cnt + j]) for j in range(c_cnt)]
     ans = solve_nonogram(r_cnt, c_cnt, row_clues, col_clues)
+    out_p = out_dir + b"/" + fname[:-3] + b".out"
     try:
+        fd = posix.open(out_p, 577, 420)
+    except FileNotFoundError:
         posix.mkdir(out_dir)
-    except FileExistsError:
-        pass
-    with open(out_dir + "/" + fname[:-3] + ".out", "w", encoding="utf-8") as fh:
-        fh.write(ans)
+        fd = posix.open(out_p, 577, 420)
+    posix.write(fd, ans)
+    posix.close(fd)
 
 
-if __name__ == "__main__":
-    main()
+main()

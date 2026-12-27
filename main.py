@@ -1,482 +1,553 @@
 import posix
 
+REV8 = [0] * 256
+for _i in range(1, 256):
+    REV8[_i] = (REV8[_i >> 1] >> 1) | ((_i & 1) << 7)
 
-def solve_nonogram(r_cnt, c_cnt, row_clues, col_clues):
-    all_c = (1 << c_cnt) - 1
-    all_r = (1 << r_cnt) - 1
 
-    def prep(clues, length):
-        k = len(clues)
-        if k == 0:
-            return (0, (), (), (), (), (), 0)
-        min_s = [0] * k
-        pos = 0
-        for i in range(k):
-            min_s[i] = pos
-            pos += clues[i] + 1
-        max_s = [0] * k
-        pos = length
-        for i in range(k - 1, -1, -1):
-            pos -= clues[i]
-            max_s[i] = pos
-            pos -= 1
-        bmasks = tuple((1 << cl) - 1 for cl in clues)
-        pls = []
-        for i in range(k):
-            cl = clues[i]
-            bm = bmasks[i]
-            arr = []
-            for p in range(min_s[i], max_s[i] + 1):
-                sep = 0
-                if p > 0:
-                    sep |= 1 << (p - 1)
-                end = p + cl
-                if end < length:
-                    sep |= 1 << end
-                arr.append((1 << p, bm << p, sep))
-            pls.append(tuple(arr))
-        slack = max_s[0] - min_s[0]
-        return (k, clues, tuple(min_s), tuple(max_s), bmasks, tuple(pls), slack)
+def make_meta(L, clues):
+    K = len(clues)
+    lo = [0] * K
+    hi = [0] * K
+    p = 0
+    for k in range(K):
+        lo[k] = p
+        p += clues[k] + 1
+    p = L
+    for k in range(K - 1, -1, -1):
+        p -= clues[k]
+        hi[k] = p
+        p -= 1
+    rmask = [((1 << (hi[k] - lo[k] + 1)) - 1) << lo[k] for k in range(K)]
+    return (L, (1 << L) - 1, K, clues, sum(clues), rmask, tuple(set(clues)), 25 - L)
 
-    r_meta = [prep(cl, c_cnt) for cl in row_clues]
-    c_meta = [prep(cl, r_cnt) for cl in col_clues]
-    r_sums = [sum(cl) for cl in row_clues]
-    c_sums = [sum(cl) for cl in col_clues]
-    cache = {}
 
-    def solve_line(meta, length, all_mask, m1, m0, cache_key, target_sum):
-        key = (cache_key, m1, m0)
-        if key in cache:
-            return cache[key]
+def check_exact(bits, clues, K):
+    x = bits
+    for k in range(K):
+        if not x:
+            return False
+        y = x >> ((x & -x).bit_length() - 1)
+        rl = (~y & -~y).bit_length() - 1
+        if rl != clues[k]:
+            return False
+        x = y >> rl
+    return x == 0
 
-        k, clues, min_s, max_s, bmasks, pls, _ = meta
-        if k == 0:
-            out = None if m1 else (0, all_mask)
-            cache[key] = out
-            return out
 
-        # O(1) cardinality shortcuts before running 4-pass DP
-        c1_cnt = m1.bit_count()
-        if c1_cnt > target_sum:
-            cache[key] = None
+def solve_line_dp(meta, c1, c0):
+    L, full, K, clues, tot, rmask, uniq_w, rsh = meta
+    if c1 & c0:
+        return None
+    if K == 0:
+        return None if c1 else (0, full)
+
+    n1 = c1.bit_count()
+    if n1 > tot:
+        return None
+    if n1 == tot:
+        return (c1, full ^ c1) if check_exact(c1, clues, K) else None
+    p1 = full ^ c0
+    np1 = p1.bit_count()
+    if np1 < tot:
+        return None
+    if np1 == tot:
+        return (p1, c0) if check_exact(p1, clues, K) else None
+
+    r8 = REV8
+    free = full ^ c1
+    c1_l1 = c1 << 1
+    vc = {}
+    for w in uniq_w:
+        r = c0
+        rem = w - 1
+        sh = 1
+        while rem:
+            step = sh if rem >= sh else rem
+            r |= r >> step
+            rem -= step
+            sh <<= 1
+        vc[w] = ((1 << (L - w + 1)) - 1) & ~r & ~c1_l1 & ~(c1 >> w)
+
+    fwd = [0] * K
+    f = vc[clues[0]] & rmask[0] & ((((c1 & -c1) << 1) - 1) if c1 else full)
+    if not f:
+        return None
+    fwd[0] = f
+    for k in range(1, K):
+        S = (f << (clues[k - 1] + 1)) & full
+        if not S:
             return None
-        poss1 = all_mask ^ m0
-        p1_cnt = poss1.bit_count()
-        if p1_cnt < target_sum:
-            cache[key] = None
+        f = ((((free + (S & free)) ^ free) | S) & full) & vc[clues[k]] & rmask[k]
+        if not f:
             return None
-        if c1_cnt == target_sum:
-            m0 = all_mask ^ m1
-        elif p1_cnt == target_sum:
-            m1 = poss1
+        fwd[k] = f
 
-        # Fast-path verification when line is fully determined
-        if (m1 | m0) == all_mask:
-            x = m1
-            idx = 0
-            while x:
-                lsb = x & -x
-                p = lsb.bit_length() - 1
-                shifted = x >> p
-                run_len = (~shifted & (shifted + 1)).bit_length() - 1
-                if idx >= k or clues[idx] != run_len:
-                    cache[key] = None
-                    return None
-                idx += 1
-                x ^= ((1 << run_len) - 1) << p
-            out = (m1, m0) if idx == k else None
-            cache[key] = out
-            return out
+    def rev(x):
+        return ((r8[x & 255] << 17) | (r8[(x >> 8) & 255] << 9) | (r8[(x >> 16) & 255] << 1) | (x >> 24)) >> rsh
 
-        fit = [0] * k
-        for i in range(k):
-            f = 0
-            for bit, bm_p, sep_p in pls[i]:
-                if not ((bm_p & m0) or (sep_p & m1)):
-                    f |= bit
-            if not f:
-                cache[key] = None
-                return None
-            fit[i] = f
+    c1_r = rev(c1)
+    free_r = full ^ c1_r
+    vrc = {w: rev(vc[w]) >> (w - 1) for w in uniq_w}
 
-        fwd = [0] * k
-        if m1:
-            first1 = (m1 & -m1).bit_length() - 1
-            f0 = fit[0] & ((1 << (first1 + 1)) - 1)
-        else:
-            f0 = fit[0]
-        if not f0:
-            cache[key] = None
+    bwd_r = [0] * K
+    wl = clues[K - 1]
+    b = vrc[wl] & ((((c1_r & -c1_r) << 1) - 1) if c1_r else full)
+    if not b:
+        return None
+    bwd_r[K - 1] = b
+    for k in range(K - 2, -1, -1):
+        S = (b << (clues[k + 1] + 1)) & full
+        if not S:
             return None
-        fwd[0] = f0
+        b = ((((free_r + (S & free_r)) ^ free_r) | S) & full) & vrc[clues[k]]
+        if not b:
+            return None
+        bwd_r[k] = b
 
-        for i in range(1, k):
-            prev_f = fwd[i - 1]
-            prev_cl = clues[i - 1]
-            fi = fit[i]
-            can = False
-            nf = 0
-            for p in range(min_s[i], max_s[i] + 1):
-                sep = p - 1
-                if (m1 >> sep) & 1:
-                    can = False
-                else:
-                    q = sep - prev_cl
-                    if q >= 0 and ((prev_f >> q) & 1):
-                        can = True
-                if can and ((fi >> p) & 1):
-                    nf |= 1 << p
-            if not nf:
-                cache[key] = None
-                return None
-            fwd[i] = nf
-
-        valid = [0] * k
-        last1 = m1.bit_length() - 1 if m1 else -1
-        min_last_p = last1 - clues[k - 1] + 1
-        vk = fwd[k - 1] & ~((1 << min_last_p) - 1) if min_last_p > 0 else fwd[k - 1]
+    valid = [0] * K
+    can1 = 0
+    for k in range(K):
+        w = clues[k]
+        vk = fwd[k] & (rev(bwd_r[k]) >> (w - 1))
         if not vk:
-            cache[key] = None
             return None
-        valid[k - 1] = vk
+        valid[k] = vk
+        r = vk
+        rem = w - 1
+        sh = 1
+        while rem:
+            step = sh if rem >= sh else rem
+            r |= r << step
+            rem -= step
+            sh <<= 1
+        can1 |= r
 
-        for i in range(k - 2, -1, -1):
-            next_v = valid[i + 1]
-            cl = clues[i]
-            fi = fwd[i]
-            next_xs = max_s[i + 1]
-            can = False
-            nv = 0
-            for p in range(max_s[i], min_s[i] - 1, -1):
-                sep = p + cl
-                if (m1 >> sep) & 1:
-                    can = False
-                else:
-                    q = sep + 1
-                    if q <= next_xs and ((next_v >> q) & 1):
-                        can = True
-                if can and ((fi >> p) & 1):
-                    nv |= 1 << p
-            if not nv:
-                cache[key] = None
-                return None
-            valid[i] = nv
+    can0 = (1 << (valid[0].bit_length() - 1)) - 1
+    vl = valid[K - 1]
+    me = (vl & -vl).bit_length() - 1 + wl
+    if me < L:
+        can0 |= full ^ ((1 << me) - 1)
 
-        can1 = 0
-        for i in range(k):
-            bm = bmasks[i]
-            m = valid[i]
-            while m:
-                lsb = m & -m
-                can1 |= bm * lsb
-                m ^= lsb
+    for k in range(1, K):
+        E = (valid[k - 1] << clues[k - 1]) & free
+        rh = (((free + E) ^ free) | E) & free
+        Br = rev((valid[k] >> 1) & free)
+        rl = rev((((free_r + Br) ^ free_r) | Br) & free_r)
+        can0 |= rh & rl
 
-        can0 = 0
-        hi0 = valid[0].bit_length() - 1
-        if hi0 > 0:
-            can0 |= (1 << hi0) - 1
-        lo_last = (valid[k - 1] & -valid[k - 1]).bit_length() - 1
-        after_last = lo_last + clues[k - 1]
-        if after_last < length:
-            can0 |= all_mask ^ ((1 << after_last) - 1)
+    nc1 = full ^ can0
+    nc0 = full ^ can1
+    return None if (nc1 & nc0) else (nc1, nc0)
 
-        for i in range(k - 1):
-            vi = valid[i]
-            vn = valid[i + 1]
-            cl = clues[i]
-            lo_x = min_s[i] + cl
-            hi_x = max_s[i + 1] - 1
-            if lo_x > hi_x:
+
+def build_dom(L, clues, c1, c0, limit=8192, swar_lim=256):
+    K = len(clues)
+    if K == 0:
+        return (0,) if c1 else None
+    min_rem = [0] * (K + 1)
+    for k in range(K - 1, -1, -1):
+        min_rem[k] = clues[k] + (1 + min_rem[k + 1] if k + 1 < K else 0)
+
+    cnt = [[0] * (L + 2) for _ in range(K + 1)]
+    for p in range(c1.bit_length(), L + 2):
+        cnt[K][p] = 1
+
+    put_ok = [0] * K
+    for k in range(K - 1, -1, -1):
+        w = clues[k]
+        blk = (1 << w) - 1
+        row, nxt = cnt[k], cnt[k + 1]
+        pok = 0
+        for p in range(L - min_rem[k], -1, -1):
+            tot = 0 if ((c1 >> p) & 1) else row[p + 1]
+            pw = p + w
+            if not ((blk << p) & c0) and (pw == L or not ((c1 >> pw) & 1)):
+                cp = nxt[pw + 1]
+                if cp:
+                    tot += cp
+                    pok |= 1 << p
+            row[p] = tot
+        put_ok[k] = pok
+
+    M = cnt[0][0]
+    if M == 0:
+        return (0,)
+    if M > limit:
+        return None
+
+    unk = ((1 << L) - 1) ^ (c1 | c0)
+    unk_cols = []
+    m = unk
+    while m:
+        bt = m & -m
+        m ^= bt
+        unk_cols.append(bt.bit_length() - 1)
+    U = len(unk_cols)
+    if U == 0:
+        return None
+
+    reach = [0] * (K + 1)
+    reach[0] = 1
+    for k in range(K):
+        w1, rk, pok, row = clues[k] + 1, reach[k], put_ok[k], cnt[k]
+        nr = 0
+        for p in range(L - min_rem[k] + 1):
+            bit = 1 << p
+            if rk & bit:
+                if not ((c1 >> p) & 1) and row[p + 1]:
+                    rk |= bit << 1
+                if pok & bit:
+                    nr |= 1 << (p + w1)
+        reach[k] = rk
+        reach[k + 1] |= nr
+
+    first_u = [U] * (L + 2)
+    ui = 0
+    for p in range(L + 2):
+        while ui < U and unk_cols[ui] < p:
+            ui += 1
+        first_u[p] = ui
+
+    nxt_h = [[0] * U] * (L + 2)
+    for k in range(K - 1, -1, -1):
+        w = clues[k]
+        w1, pok, rk, row, nxt_c = w + 1, put_ok[k], reach[k], cnt[k], cnt[k + 1]
+        cur_h = [None] * (L + 2)
+        last_blk = k == K - 1
+        for p in range(L - min_rem[k], -1, -1):
+            bit = 1 << p
+            if not (rk & bit):
                 continue
-            lmask = 0
-            reach = False
-            for x in range(lo_x, hi_x + 1):
-                if (m1 >> x) & 1:
-                    reach = False
+            c_skip = 0 if ((c1 >> p) & 1) else row[p + 1]
+            c_put = nxt_c[p + w1] if (pok & bit) else 0
+            pw = p + w
+            if c_skip and c_put:
+                hs = cur_h[p + 1]
+                ones_put = ((1 << c_put) - 1) << c_skip
+                out = hs[:]
+                idx = first_u[p]
+                if last_blk:
+                    while idx < U and unk_cols[idx] < pw:
+                        out[idx] |= ones_put
+                        idx += 1
                 else:
-                    if (vi >> (x - cl)) & 1:
-                        reach = True
-                    if reach:
-                        lmask |= 1 << x
-            if not lmask:
+                    hp = nxt_h[p + w1]
+                    while idx < U:
+                        if unk_cols[idx] < pw:
+                            out[idx] |= ones_put
+                        elif hp[idx]:
+                            out[idx] |= hp[idx] << c_skip
+                        idx += 1
+                cur_h[p] = out
+            elif c_skip:
+                cur_h[p] = cur_h[p + 1]
+            else:
+                out = nxt_h[p + w1][:]
+                ones_put = (1 << c_put) - 1
+                idx = first_u[p]
+                while idx < U and unk_cols[idx] < pw:
+                    out[idx] = ones_put
+                    idx += 1
+                cur_h[p] = out
+        nxt_h = cur_h
+
+    u_h1 = nxt_h[0]
+    all_m = (1 << M) - 1
+    h1 = [all_m if ((c1 >> i) & 1) else 0 for i in range(L)]
+    h0 = [all_m if ((c0 >> i) & 1) else 0 for i in range(L)]
+    for idx, pos in enumerate(unk_cols):
+        x = u_h1[idx]
+        h1[pos] = x
+        h0[pos] = all_m ^ x
+
+    if M <= swar_lim:
+        S = M + 1
+        one = gmask = lmax = H0 = H1 = 0
+        g2bt = {}
+        for idx, pos in enumerate(unk_cols):
+            sh = idx * S
+            one |= 1 << sh
+            gb = 1 << (sh + M)
+            gmask |= gb
+            lmax |= all_m << sh
+            H0 |= h0[pos] << sh
+            H1 |= h1[pos] << sh
+            g2bt[gb] = 1 << pos
+        return (1, M, h1, h0, one, gmask, lmax, H0, H1, g2bt)
+    return (2, M, h1, h0, tuple((1 << pos, h0[pos], h1[pos]) for pos in unk_cols))
+
+
+def solve_nonogram(R, C, rc, cc):
+    metas = ([make_meta(C, cl) for cl in rc], [make_meta(R, cl) for cl in cc])
+    fulls = ((1 << C) - 1, (1 << R) - 1)
+    g1 = ([0] * R, [0] * C)
+    g0 = ([0] * R, [0] * C)
+
+    q = [(1 << R) - 1, (1 << C) - 1]
+    while q[0] or q[1]:
+        for s in (0, 1):
+            os = 1 - s
+            s1, s0, o1, o0, sm = g1[s], g0[s], g1[os], g0[os], metas[s]
+            while q[s]:
+                lb = q[s] & -q[s]
+                q[s] ^= lb
+                i = lb.bit_length() - 1
+                res = solve_line_dp(sm[i], s1[i], s0[i])
+                if res is None:
+                    return None
+                n1, n0 = res
+                d1, d0 = n1 ^ s1[i], n0 ^ s0[i]
+                if d1 or d0:
+                    s1[i], s0[i] = n1, n0
+                    for dm, tgt, opp in ((d1, o1, o0), (d0, o0, o1)):
+                        while dm:
+                            bt = dm & -dm
+                            dm ^= bt
+                            j = bt.bit_length() - 1
+                            if opp[j] & lb:
+                                return None
+                            tgt[j] |= lb
+                            q[os] |= bt
+
+    r1, c1 = g1
+    r0, c0 = g0
+    r_full, c_full = fulls
+    if all((r1[r] | r0[r]) == r_full for r in range(R)):
+        return r1
+
+    doms = ([None] * R, [None] * C)
+    alives = ([0] * R, [0] * C)
+    fast = [0, 0]
+    for s, n_lines, L_len, clues_s in ((0, R, C, rc), (1, C, R, cc)):
+        s1, s0, sf, sd, sa = g1[s], g0[s], fulls[s], doms[s], alives[s]
+        fm = 0
+        for i in range(n_lines):
+            if (s1[i] | s0[i]) != sf:
+                d = build_dom(L_len, clues_s[i], s1[i], s0[i])
+                if d is not None:
+                    if d[0] == 0:
+                        return None
+                    sd[i] = d
+                    sa[i] = (1 << d[1]) - 1
+                    fm |= 1 << i
+        fast[s] = fm
+
+    alc = ([{} for _ in range(R)], [{} for _ in range(C)])
+    dpc = ([{} for _ in range(R)], [{} for _ in range(C)])
+    r_dom, c_dom = doms
+    r_alive, c_alive = alives
+
+    def propagate(rq, cq):
+        qs = [rq, cq]
+        f0, f1 = fast
+        while qs[0] or qs[1]:
+            fqs = [qs[0] & f0, qs[1] & f1]
+            if fqs[0] or fqs[1]:
+                qs[0] ^= fqs[0]
+                qs[1] ^= fqs[1]
+                while fqs[0] or fqs[1]:
+                    for s in (0, 1):
+                        if not fqs[s]:
+                            continue
+                        os = 1 - s
+                        s1, s0, sf = g1[s], g0[s], fulls[s]
+                        o1, o0 = g1[os], g0[os]
+                        sd, sa, salc = doms[s], alives[s], alc[s]
+                        od, oa = doms[os], alives[os]
+                        while fqs[s]:
+                            lb = fqs[s] & -fqs[s]
+                            fqs[s] ^= lb
+                            i = lb.bit_length() - 1
+                            a1, a0 = s1[i], s0[i]
+                            if (a1 | a0) == sf:
+                                continue
+                            al = sa[i]
+                            cache = salc[i]
+                            res = cache.get(al)
+                            if res is None:
+                                d = sd[i]
+                                n1, n0 = a1, a0
+                                if d[0] == 1:
+                                    _, _, _, _, one, gmask, lmax, H0, H1, g2bt = d
+                                    rep = al * one
+                                    gm = (((rep & H0) + lmax) & gmask) ^ gmask
+                                    while gm:
+                                        b = gm & -gm
+                                        gm ^= b
+                                        n1 |= g2bt[b]
+                                    gm = (((rep & H1) + lmax) & gmask) ^ gmask
+                                    while gm:
+                                        b = gm & -gm
+                                        gm ^= b
+                                        n0 |= g2bt[b]
+                                else:
+                                    unk = sf ^ (a1 | a0)
+                                    if not (al & (al - 1)):
+                                        for bt, _, hc1 in d[4]:
+                                            if unk & bt:
+                                                if al & hc1:
+                                                    n1 |= bt
+                                                else:
+                                                    n0 |= bt
+                                    else:
+                                        for bt, hc0, hc1 in d[4]:
+                                            if unk & bt:
+                                                if not (al & hc0):
+                                                    n1 |= bt
+                                                elif not (al & hc1):
+                                                    n0 |= bt
+                                res = (n1, n0)
+                                cache[al] = res
+                            else:
+                                n1, n0 = res
+                            d1 = n1 & ~a1
+                            d0 = n0 & ~a0
+                            if d1 or d0:
+                                s1[i] = a1 | d1
+                                s0[i] = a0 | d0
+                                for dm, tgt, opp, didx in ((d1, o1, o0, 2), (d0, o0, o1, 3)):
+                                    while dm:
+                                        bt = dm & -dm
+                                        dm ^= bt
+                                        j = bt.bit_length() - 1
+                                        if opp[j] & lb:
+                                            return False
+                                        tgt[j] |= lb
+                                        dj = od[j]
+                                        if dj is not None:
+                                            oal = oa[j] & dj[didx][i]
+                                            if not oal:
+                                                return False
+                                            oa[j] = oal
+                                            fqs[os] |= bt
+                                        else:
+                                            qs[os] |= bt
                 continue
-            rmask = 0
-            reach = False
-            for x in range(hi_x, lo_x - 1, -1):
-                if (m1 >> x) & 1:
-                    reach = False
-                else:
-                    if (vn >> (x + 1)) & 1:
-                        reach = True
-                    if reach:
-                        rmask |= 1 << x
-            can0 |= lmask & rmask
 
-        nm1 = all_mask ^ can0
-        nm0 = all_mask ^ can1
-        if nm1 & nm0:
-            cache[key] = None
-            return None
-        out = (nm1, nm0)
-        cache[key] = out
-        return out
-
-    def propagate(r1, r0, c1, c0, dr, dc):
-        gained = 0
-        while dr or dc:
-            while dr:
-                lsb = dr & -dr
-                r = lsb.bit_length() - 1
-                dr ^= lsb
-                om1 = r1[r]
-                om0 = r0[r]
-                res = solve_line(r_meta[r], c_cnt, all_c, om1, om0, r, r_sums[r])
+            s = 0 if qs[0] else 1
+            os = 1 - s
+            lb = qs[s] & -qs[s]
+            qs[s] ^= lb
+            i = lb.bit_length() - 1
+            s1, s0 = g1[s], g0[s]
+            a1, a0 = s1[i], s0[i]
+            cache = dpc[s][i]
+            key = (a1, a0)
+            res = cache.get(key)
+            if res is None:
+                res = solve_line_dp(metas[s][i], a1, a0)
                 if res is None:
-                    return -1
-                nm1, nm0 = res
-                d1 = nm1 ^ om1
-                d0 = nm0 ^ om0
-                if d1 or d0:
-                    r1[r] = nm1
-                    r0[r] = nm0
-                    rbit = 1 << r
-                    m = d1
-                    while m:
-                        cl = m & -m
-                        c = cl.bit_length() - 1
-                        m ^= cl
-                        if c0[c] & rbit:
-                            return -1
-                        c1[c] |= rbit
-                        dc |= cl
-                        gained += 1
-                    m = d0
-                    while m:
-                        cl = m & -m
-                        c = cl.bit_length() - 1
-                        m ^= cl
-                        if c1[c] & rbit:
-                            return -1
-                        c0[c] |= rbit
-                        dc |= cl
-                        gained += 1
-            while dc:
-                lsb = dc & -dc
-                c = lsb.bit_length() - 1
-                dc ^= lsb
-                om1 = c1[c]
-                om0 = c0[c]
-                res = solve_line(c_meta[c], r_cnt, all_r, om1, om0, r_cnt + c, c_sums[c])
-                if res is None:
-                    return -1
-                nm1, nm0 = res
-                d1 = nm1 ^ om1
-                d0 = nm0 ^ om0
-                if d1 or d0:
-                    c1[c] = nm1
-                    c0[c] = nm0
-                    cbit = 1 << c
-                    m = d1
-                    while m:
-                        rl = m & -m
-                        r = rl.bit_length() - 1
-                        m ^= rl
-                        if r0[r] & cbit:
-                            return -1
-                        r1[r] |= cbit
-                        dr |= rl
-                        gained += 1
-                    m = d0
-                    while m:
-                        rl = m & -m
-                        r = rl.bit_length() - 1
-                        m ^= rl
-                        if r1[r] & cbit:
-                            return -1
-                        r0[r] |= cbit
-                        dr |= rl
-                        gained += 1
-        return gained
+                    return False
+                cache[key] = res
+            n1, n0 = res
+            d1, d0 = n1 ^ a1, n0 ^ a0
+            if d1 or d0:
+                s1[i], s0[i] = n1, n0
+                o1, o0, od, oa = g1[os], g0[os], doms[os], alives[os]
+                for dm, tgt, opp, didx in ((d1, o1, o0, 2), (d0, o0, o1, 3)):
+                    while dm:
+                        bt = dm & -dm
+                        dm ^= bt
+                        j = bt.bit_length() - 1
+                        if opp[j] & lb:
+                            return False
+                        tgt[j] |= lb
+                        dj = od[j]
+                        if dj is not None:
+                            oal = oa[j] & dj[didx][i]
+                            if not oal:
+                                return False
+                            oa[j] = oal
+                        qs[os] |= bt
+        return True
 
-    def count_unknowns(r1, r0):
-        tot = 0
-        for r in range(r_cnt):
-            tot += (all_c ^ (r1[r] | r0[r])).bit_count()
-        return tot
+    def dfs():
+        br = -1
+        bc = -1
+        best_u = 100
+        for r in range(R):
+            unk = r_full ^ (r1[r] | r0[r])
+            if unk:
+                u = unk.bit_count()
+                if u < best_u:
+                    best_u = u
+                    br = r
+                    bc = (unk & -unk).bit_length() - 1
+                    if u == 1:
+                        break
+        if best_u > 1:
+            for c in range(C):
+                unk = c_full ^ (c1[c] | c0[c])
+                if unk:
+                    u = unk.bit_count()
+                    if u < best_u:
+                        best_u = u
+                        bc = c
+                        br = (unk & -unk).bit_length() - 1
+                        if u == 1:
+                            break
+        if br == -1:
+            return True
 
-    def pick_candidates(r1, r0, c1, c0, limit=8):
-        r_unk = [all_c ^ (r1[r] | r0[r]) for r in range(r_cnt)]
-        c_unk = [all_r ^ (c1[c] | c0[c]) for c in range(c_cnt)]
-        r_uc = [u.bit_count() for u in r_unk]
-        c_uc = [u.bit_count() for u in c_unk]
-        # Focus on the tightest rows first for fast candidate scoring
-        active_rows = sorted((r_uc[r], r) for r in range(r_cnt) if r_uc[r])[:8]
-        cands = []
-        for ru, r in active_rows:
-            u = r_unk[r]
-            kn = r1[r] | r0[r]
-            m = u
-            while m:
-                cl = m & -m
-                c = cl.bit_length() - 1
-                m ^= cl
-                cu = c_uc[c]
-                adj = 0
-                if c > 0 and ((kn >> (c - 1)) & 1):
-                    adj += 2
-                if c + 1 < c_cnt and ((kn >> (c + 1)) & 1):
-                    adj += 2
-                ckn = c1[c] | c0[c]
-                if r > 0 and ((ckn >> (r - 1)) & 1):
-                    adj += 2
-                if r + 1 < r_cnt and ((ckn >> (r + 1)) & 1):
-                    adj += 2
-                score = adj * 32 - (ru + cu) * 4 - min(ru, cu) * 8
-                cands.append((score, r, c))
-        cands.sort(reverse=True)
-        return [(r, c) for _, r, c in cands[:limit]]
-
-    def dfs(r1, r0, c1, c0):
-        while True:
-            rem = count_unknowns(r1, r0)
-            if rem == 0:
-                return r1
-
-            cands = pick_candidates(r1, r0, c1, c0, 12)
-            deduced = False
-            best_score = -1
-            best_branch = None
-
-            for idx_c, (r, c) in enumerate(cands):
-                if idx_c >= 4 and best_score >= 48:
-                    break
-                cbit = 1 << c
-                rbit = 1 << r
-                # Probe 1
-                a_r1, a_r0, a_c1, a_c0 = r1[:], r0[:], c1[:], c0[:]
-                a_r1[r] |= cbit
-                a_c1[c] |= rbit
-                g1 = propagate(a_r1, a_r0, a_c1, a_c0, rbit, cbit)
-                if g1 < 0:
-                    # Forced 0!
-                    r0[r] |= cbit
-                    c0[c] |= rbit
-                    if propagate(r1, r0, c1, c0, rbit, cbit) < 0:
-                        return None
-                    deduced = True
-                    break
-                if g1 + 1 == rem:
-                    return a_r1
-
-                # Probe 0
-                b_r1, b_r0, b_c1, b_c0 = r1[:], r0[:], c1[:], c0[:]
-                b_r0[r] |= cbit
-                b_c0[c] |= rbit
-                g0 = propagate(b_r1, b_r0, b_c1, b_c0, rbit, cbit)
-                if g0 < 0:
-                    # Forced 1!
-                    r1[:] = a_r1
-                    r0[:] = a_r0
-                    c1[:] = a_c1
-                    c0[:] = a_c0
-                    deduced = True
-                    break
-                if g0 + 1 == rem:
-                    return b_r1
-
-                # Shared-intersection deduction across both probes
-                dr = 0
-                dc = 0
-                for ri in range(r_cnt):
-                    sh1 = (a_r1[ri] & b_r1[ri]) ^ r1[ri]
-                    sh0 = (a_r0[ri] & b_r0[ri]) ^ r0[ri]
-                    if sh1 or sh0:
-                        r1[ri] |= sh1
-                        r0[ri] |= sh0
-                        dr |= 1 << ri
-                        dc |= sh1 | sh0
-                        rbi = 1 << ri
-                        m = sh1
-                        while m:
-                            cl = m & -m
-                            c1[cl.bit_length() - 1] |= rbi
-                            m ^= cl
-                        m = sh0
-                        while m:
-                            cl = m & -m
-                            c0[cl.bit_length() - 1] |= rbi
-                            m ^= cl
-                if dr:
-                    if propagate(r1, r0, c1, c0, dr, dc) < 0:
-                        return None
-                    deduced = True
-                    break
-
-                # Max-impact branch heuristic (Wu-Lin-Chen)
-                sc = min(g1, g0) * 16 + g1 + g0
-                if sc > best_score:
-                    best_score = sc
-                    if g1 >= g0:
-                        best_branch = ((a_r1, a_r0, a_c1, a_c0), (b_r1, b_r0, b_c1, b_c0))
+        snap = (r1[:], r0[:], c1[:], c0[:], r_alive[:], c_alive[:])
+        rbit, cbit = 1 << br, 1 << bc
+        rd, cd = r_dom[br], c_dom[bc]
+        for tgt_r, tgt_c, opp_r, opp_c, didx in ((r1, c1, r0, c0, 2), (r0, c0, r1, c1, 3)):
+            if not ((opp_r[br] & cbit) or (opp_c[bc] & rbit)):
+                tgt_r[br] |= cbit
+                tgt_c[bc] |= rbit
+                ok = True
+                if rd is not None:
+                    al = r_alive[br] & rd[didx][bc]
+                    if not al:
+                        ok = False
                     else:
-                        best_branch = ((b_r1, b_r0, b_c1, b_c0), (a_r1, a_r0, a_c1, a_c0))
-                if g1 >= 10 and g0 >= 10:
-                    break
+                        r_alive[br] = al
+                if ok and cd is not None:
+                    al = c_alive[bc] & cd[didx][br]
+                    if not al:
+                        ok = False
+                    else:
+                        c_alive[bc] = al
+                if ok and propagate(rbit, cbit) and dfs():
+                    return True
+            r1[:], r0[:], c1[:], c0[:], r_alive[:], c_alive[:] = snap
+        return False
 
-            if deduced:
-                continue
-
-            first, second = best_branch
-            sol = dfs(first[0], first[1], first[2], first[3])
-            if sol is not None:
-                return sol
-            return dfs(second[0], second[1], second[2], second[3])
-
-    row1 = [0] * r_cnt
-    row0 = [0] * r_cnt
-    col1 = [0] * c_cnt
-    col0 = [0] * c_cnt
-    if propagate(row1, row0, col1, col0, all_r, all_c) < 0:
-        raise ValueError("Unsolvable puzzle")
-    sol = dfs(row1, row0, col1, col0)
-    if sol is None:
-        raise ValueError("No solution found")
-    out = bytearray()
-    for r in range(r_cnt):
-        m = sol[r]
-        for c in range(c_cnt):
-            out.append(35 if (m >> c) & 1 else 46)
-        out.append(10)
-    return bytes(out)
+    return r1 if dfs() else None
 
 
 def main():
     env = posix.environ
-    in_dir = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
-    out_dir = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
-    fname = next(f for f in posix.listdir(in_dir) if f.endswith(b".in"))
-    fd = posix.open(in_dir + b"/" + fname, 0)
+    in_d = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
+    out_d = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
+    fn = next(f for f in posix.listdir(in_d) if f.endswith(b".in"))
+    fd = posix.open(in_d + b"/" + fn, 0)
     raw = posix.read(fd, 65536)
     posix.close(fd)
+
     lines = raw.splitlines()
-    parts = lines[0].split()
-    r_cnt = int(parts[0])
-    c_cnt = int(parts[1])
+    p0 = lines[0].split()
+    R, C = int(p0[0]), int(p0[1])
+    rc = [() if ln == b"0" else tuple(int(x) for x in ln.split() if x != b"0") for ln in lines[1 : 1 + R]]
+    cc = [() if ln == b"0" else tuple(int(x) for x in ln.split() if x != b"0") for ln in lines[1 + R : 1 + R + C]]
 
-    def parse_clue(s):
-        vals = [int(x) for x in s.split()]
-        return () if (len(vals) == 1 and vals[0] == 0) else tuple(vals)
+    sol = solve_nonogram(R, C, rc, cc)
+    out = bytearray()
+    for r in range(R):
+        row = sol[r]
+        for c in range(C):
+            out.append(35 if (row >> c) & 1 else 46)
+        out.append(10)
 
-    row_clues = [parse_clue(lines[1 + i]) for i in range(r_cnt)]
-    col_clues = [parse_clue(lines[1 + r_cnt + j]) for j in range(c_cnt)]
-    ans = solve_nonogram(r_cnt, c_cnt, row_clues, col_clues)
-    out_p = out_dir + b"/" + fname[:-3] + b".out"
+    out_p = out_d + b"/" + fn[:-3] + b".out"
     try:
         fd = posix.open(out_p, 577, 420)
     except FileNotFoundError:
-        posix.mkdir(out_dir)
+        posix.mkdir(out_d)
         fd = posix.open(out_p, 577, 420)
-    posix.write(fd, ans)
+    posix.write(fd, out)
     posix.close(fd)
 
 
